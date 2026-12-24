@@ -1,5 +1,0 @@
-yfinance>=0.2.40
-pandas>=2.1.0
-numpy>=1.26.0
-gspread>=6.1.0
-google-auth>=2.29.0
