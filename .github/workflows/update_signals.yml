@@ -1,1 +1,28 @@
-name: Update Technical Signals 〜
+name: Update Technical Signals
+
+on:
+  schedule:
+    # 08:20 JST = 23:20 UTC (前日)
+    - cron: "20 23 * * *"
+    # 18:20 JST = 09:20 UTC
+    - cron: "20 9 * * *"
+  workflow_dispatch:
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run technical signal updater
+        env:
+          CONFIG_SPREADSHEET_ID: ${{ secrets.CONFIG_SPREADSHEET_ID }}
+          GCP_SERVICE_ACCOUNT_JSON: ${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}
+        run: python scripts/update_technical_signals.py
