@@ -41,14 +41,17 @@ OUTPUT_HEADERS = [
     "複合BUY数",
     "複合SELL数",
     "更新日時",
+    "ローソク足形状",
+    "チャートパターン",
+    "パターン信頼度",
 ]
 
 EXCLUDED_FLAGS = {"TRUE", "1", "YES", "Y", "除外"}
 
 
 def normalize_code(raw: str) -> str:
-    s = re.sub(r"\.T$", "", str(raw or "").strip(), flags=re.IGNORECASE)
-    return s.upper() if re.match(r"^[0-9A-Z]{4}$", s, flags=re.IGNORECASE) else ""
+    s = re.sub(r"\.T\$", "", str(raw or "").strip(), flags=re.IGNORECASE)
+    return s.upper() if re.match(r"^[0-9A-Z]{4}\$", s, flags=re.IGNORECASE) else ""
 
 
 def get_gspread_client() -> gspread.Client:
@@ -130,6 +133,88 @@ def wilder_rsi(closes: pd.Series, period: int = 14) -> pd.Series:
     return rsi
 
 
+def detect_candle_pattern(df: pd.DataFrame, vol_ratio: float) -> tuple[str, int, int]:
+    """直近足（+出来高）からローソク足シグナルを判定（参考表示用）"""
+    if len(df) < 20 or not all(col in df.columns for col in ["Open", "High", "Low", "Close"]):
+        return "-", 0, 0
+
+    last = df.iloc[-1]
+    o = float(last["Open"])
+    h = float(last["High"])
+    l = float(last["Low"])
+    c = float(last["Close"])
+    rng = max(h - l, 1e-9)
+    body = abs(c - o)
+    upper_wick = h - max(o, c)
+    lower_wick = min(o, c) - l
+
+    avg_rng = float((df["High"].tail(20).astype(float) - df["Low"].tail(20).astype(float)).mean())
+    is_big_bar = avg_rng > 0 and rng >= avg_rng * 1.8 and body >= rng * 0.65
+    is_vol_spike = np.isfinite(vol_ratio) and vol_ratio >= 1.5
+
+    if is_big_bar and is_vol_spike:
+        if c > o:
+            return "大陽線+出来高(BUY)", 1, 0
+        if c < o:
+            return "大陰線+出来高(SELL)", 0, 1
+
+    if lower_wick >= body * 2.0 and lower_wick >= rng * 0.55 and upper_wick <= rng * 0.15:
+        return "ピンバー/下ひげ(BUY)", 1, 0
+
+    if upper_wick >= body * 2.0 and upper_wick >= rng * 0.55 and lower_wick <= rng * 0.15:
+        return "墓石型/上ひげ(SELL)", 0, 1
+
+    return "-", 0, 0
+
+
+def detect_chart_pattern(closes: pd.Series, tol: float = 0.03) -> tuple[str, str, int, int]:
+    """直近9ヶ月日足からW底/逆三尊/W天井/三尊の近似判定（参考表示用）"""
+    arr = closes.to_numpy(dtype=float)
+    if len(arr) < 60:
+        return "-", "低", 0, 0
+
+    order = 5
+    lows, highs = [], []
+    for i in range(order, len(arr) - order):
+        win = arr[i - order : i + order + 1]
+        if arr[i] == win.min():
+            lows.append((i, arr[i]))
+        if arr[i] == win.max():
+            highs.append((i, arr[i]))
+
+    last_c = arr[-1]
+
+    if len(lows) >= 2:
+        (i1, l1), (i2, l2) = lows[-2], lows[-1]
+        if abs(l1 - l2) / max(l1, 1e-9) <= tol and i2 - i1 >= 10:
+            neck = arr[i1:i2].max()
+            if last_c > neck * (1 - 0.005):
+                return "ダブルボトム突破(BUY)", "中", 1, 0
+
+    if len(highs) >= 2:
+        (i1, h1), (i2, h2) = highs[-2], highs[-1]
+        if abs(h1 - h2) / max(h1, 1e-9) <= tol and i2 - i1 >= 10:
+            neck = arr[i1:i2].min()
+            if last_c < neck * (1 + 0.005):
+                return "ダブルトップ割れ(SELL)", "中", 0, 1
+
+    if len(lows) >= 3:
+        (_, l1), (i2, l2), (_, l3) = lows[-3], lows[-2], lows[-1]
+        if l2 < l1 * (1 - tol) and l2 < l3 * (1 - tol) and abs(l1 - l3) / max(l1, 1e-9) <= tol:
+            neck = arr[i2:].max()
+            if last_c >= neck * 0.995:
+                return "逆三尊突破(BUY)", "中", 1, 0
+
+    if len(highs) >= 3:
+        (_, h1), (i2, h2), (_, h3) = highs[-3], highs[-2], highs[-1]
+        if h2 > h1 * (1 + tol) and h2 > h3 * (1 + tol) and abs(h1 - h3) / max(h1, 1e-9) <= tol:
+            neck = arr[i2:].min()
+            if last_c <= neck * 1.005:
+                return "三尊天井割れ(SELL)", "中", 0, 1
+
+    return "-", "低", 0, 0
+
+
 def compute_indicators_and_signals(ticker: str, item: dict, now_str: str) -> list:
     df = yf.download(
         ticker,
@@ -144,7 +229,8 @@ def compute_indicators_and_signals(ticker: str, item: dict, now_str: str) -> lis
         row[0], row[1], row[2] = item["code"], item["ticker"], item["name"]
         row[16] = "データ不足/未取得"
         row[23], row[24] = 0, 0
-        row[-1] = now_str
+        row[25] = now_str
+        row[26], row[27], row[28] = "-", "-", "低"
         return row
 
     if isinstance(df.columns, pd.MultiIndex):
@@ -158,210 +244,4 @@ def compute_indicators_and_signals(ticker: str, item: dict, now_str: str) -> lis
     ma25 = closes.rolling(25).mean()
     ma75 = closes.rolling(75).mean()
 
-    bb_mid = closes.rolling(20).mean()
-    bb_sd = closes.rolling(20).std(ddof=0)
-    bb_up2, bb_dn2 = bb_mid + 2 * bb_sd, bb_mid - 2 * bb_sd
-    bb_up3, bb_dn3 = bb_mid + 3 * bb_sd, bb_mid - 3 * bb_sd
-
-    rsi14 = wilder_rsi(closes, 14)
-
-    ema12 = closes.ewm(span=12, adjust=False).mean()
-    ema26 = closes.ewm(span=26, adjust=False).mean()
-    macd = ema12 - ema26
-    signal = macd.ewm(span=9, adjust=False).mean()
-    hist = macd - signal
-
-    vol_avg20 = volumes.rolling(20).mean()
-
-    last_dt = df.index[-1].strftime("%Y-%m-%d")
-    close_last = float(closes.iloc[-1])
-    prev_close = float(closes.iloc[-2]) if len(closes) >= 2 else close_last
-    change_pct = ((close_last - prev_close) / prev_close * 100.0) if prev_close else np.nan
-    vol_ratio = (
-        (float(volumes.iloc[-1]) / float(vol_avg20.iloc[-1]))
-        if pd.notna(vol_avg20.iloc[-1]) and vol_avg20.iloc[-1]
-        else np.nan
-    )
-
-    buy_cnt = 0
-    sell_cnt = 0
-
-    ma_cross = "-"
-    if (
-        len(closes) >= 2
-        and pd.notna(ma5.iloc[-2])
-        and pd.notna(ma25.iloc[-2])
-        and pd.notna(ma5.iloc[-1])
-        and pd.notna(ma25.iloc[-1])
-    ):
-        if ma5.iloc[-2] <= ma25.iloc[-2] and ma5.iloc[-1] > ma25.iloc[-1]:
-            ma_cross = "GC(5/25)"
-            buy_cnt += 1
-        elif ma5.iloc[-2] >= ma25.iloc[-2] and ma5.iloc[-1] < ma25.iloc[-1]:
-            ma_cross = "DC(5/25)"
-            sell_cnt += 1
-
-    bb_state = "圏内"
-    if pd.notna(bb_up3.iloc[-1]) and close_last >= bb_up3.iloc[-1]:
-        bb_state = "+3σ到達(SELL警戒)"
-        sell_cnt += 1
-    elif pd.notna(bb_dn3.iloc[-1]) and close_last <= bb_dn3.iloc[-1]:
-        bb_state = "-3σ到達(BUY反発)"
-        buy_cnt += 1
-    elif pd.notna(bb_up2.iloc[-1]) and close_last >= bb_up2.iloc[-1]:
-        bb_state = "+2σ到達"
-        sell_cnt += 1
-    elif pd.notna(bb_dn2.iloc[-1]) and close_last <= bb_dn2.iloc[-1]:
-        bb_state = "-2σ到達"
-        buy_cnt += 1
-
-    rsi_state = "中立"
-    r_last = rsi14.iloc[-1]
-    r_prev = rsi14.iloc[-2] if len(rsi14) >= 2 else np.nan
-    if pd.notna(r_last):
-        if r_last <= 30 and pd.notna(r_prev) and r_last > r_prev:
-            rsi_state = "売られすぎ反転(BUY)"
-            buy_cnt += 1
-        elif r_last >= 70 and pd.notna(r_prev) and r_last < r_prev:
-            rsi_state = "買われすぎ失速(SELL)"
-            sell_cnt += 1
-        elif r_last <= 30:
-            rsi_state = "売られすぎ圏"
-        elif r_last >= 70:
-            rsi_state = "買われすぎ圏"
-
-    macd_state = "-"
-    if len(macd) >= 2 and all(
-        pd.notna(x) for x in [macd.iloc[-2], signal.iloc[-2], macd.iloc[-1], signal.iloc[-1]]
-    ):
-        if macd.iloc[-2] <= signal.iloc[-2] and macd.iloc[-1] > signal.iloc[-1]:
-            macd_state = "GC(0線以下/BUY)" if macd.iloc[-1] < 0 else "GC(BUY)"
-            buy_cnt += 1
-        elif macd.iloc[-2] >= signal.iloc[-2] and macd.iloc[-1] < signal.iloc[-1]:
-            macd_state = "DC(高値圏/SELL)" if macd.iloc[-1] > 0 else "DC(SELL)"
-            sell_cnt += 1
-
-    def r2(val):
-        if val is None or pd.isna(val) or not np.isfinite(val):
-            return ""
-        return round(float(val), 2)
-
-    return [
-        item["code"],
-        item["ticker"],
-        item["name"],
-        last_dt,
-        r2(close_last),
-        r2(change_pct),
-        r2(vol_ratio),
-        r2(ma5.iloc[-1]),
-        r2(ma25.iloc[-1]),
-        r2(ma75.iloc[-1]),
-        ma_cross,
-        r2(bb_mid.iloc[-1]),
-        r2(bb_up2.iloc[-1]),
-        r2(bb_dn2.iloc[-1]),
-        r2(bb_up3.iloc[-1]),
-        r2(bb_dn3.iloc[-1]),
-        bb_state,
-        r2(r_last),
-        rsi_state,
-        r2(macd.iloc[-1]),
-        r2(signal.iloc[-1]),
-        r2(hist.iloc[-1]),
-        macd_state,
-        buy_cnt,
-        sell_cnt,
-        now_str,
-    ]
-
-
-def get_or_create_output_ws(sh: gspread.Spreadsheet) -> gspread.Worksheet:
-    try:
-        ws = sh.worksheet(OUTPUT_SHEET_NAME)
-    except gspread.WorksheetNotFound:
-        ws = sh.add_worksheet(title=OUTPUT_SHEET_NAME, rows=200, cols=len(OUTPUT_HEADERS))
-
-    current_header = ws.row_values(1)
-    if current_header != OUTPUT_HEADERS:
-        ws.update("A1", [OUTPUT_HEADERS], value_input_option="RAW")
-    return ws
-
-
-def to_int_safe(val) -> int:
-    try:
-        if val is None or val == "":
-            return 0
-        return int(float(val))
-    except (ValueError, TypeError):
-        return 0
-
-
-def deduplicate_rows_by_code(rows: list[list]) -> list[list]:
-    seen_codes = set()
-    unique_rows = []
-    for r in rows:
-        code = normalize_code(r[0] if len(r) > 0 else "")
-        key = code or str(r[1] if len(r) > 1 else "").strip()
-        if not key or key in seen_codes:
-            continue
-        seen_codes.add(key)
-        unique_rows.append(r)
-    return unique_rows
-
-
-def main():
-    jst = timezone(timedelta(hours=9))
-    now_str = datetime.now(jst).strftime("%Y-%m-%d %H:%M")
-    print(f"START update_technical_signals at {now_str}")
-
-    gc = get_gspread_client()
-    sh = gc.open_by_key(SPREADSHEET_ID)
-    src_ws = sh.worksheet(SOURCE_SHEET_NAME)
-    out_ws = get_or_create_output_ws(sh)
-
-    targets = load_unique_targets(src_ws)
-    rows = []
-    err_cnt = 0
-    for item in targets:
-        try:
-            row = compute_indicators_and_signals(item["ticker"], item, now_str)
-            if str(row[16]).startswith("データ不足"):
-                err_cnt += 1
-            rows.append(row)
-        except Exception as e:
-            err_cnt += 1
-            err_row = [""] * len(OUTPUT_HEADERS)
-            err_row[0], err_row[1], err_row[2] = item["code"], item["ticker"], item["name"]
-            err_row[16] = f"取得エラー: {str(e)[:80]}"
-            err_row[23], err_row[24] = 0, 0
-            err_row[-1] = now_str
-            rows.append(err_row)
-        time.sleep(0.25)
-
-    rows = deduplicate_rows_by_code(rows)
-    rows.sort(key=lambda r: (to_int_safe(r[23]), to_int_safe(r[24])), reverse=True)
-
-    target_rows = max(len(rows) + 20, 200)
-    if out_ws.row_count < len(rows) + 5:
-        out_ws.resize(rows=target_rows, cols=len(OUTPUT_HEADERS))
-    out_ws.batch_clear([f"A2:Z{max(out_ws.row_count, 2)}"])
-    if rows:
-        out_ws.update("A2", rows, value_input_option="RAW")
-        end_row = len(rows) + 1
-        out_ws.format(
-            [
-                f"E2:J{end_row}",
-                f"L2:P{end_row}",
-                f"R2:R{end_row}",
-                f"T2:V{end_row}",
-            ],
-            {"numberFormat": {"type": "NUMBER", "pattern": "0.##"}},
-        )
-        out_ws.format(f"X2:Y{end_row}", {"numberFormat": {"type": "NUMBER", "pattern": "0"}})
-
-    print(f"Updated {len(rows)} rows (short/errors: {err_cnt}) into {OUTPUT_SHEET_NAME} at {now_str}")
-
-
-if __name__ == "__main__":
-    main()
+    bb_
