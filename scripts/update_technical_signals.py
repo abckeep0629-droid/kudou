@@ -131,4 +131,4 @@ def compute_indicators_and_signals(ticker: str, item: dict, now_str: str) -> lis
         progress=False,
         threads=False,
     )
-    if df is None or df.empty or len
+if df is None or df.empty or len(df) < 40:
