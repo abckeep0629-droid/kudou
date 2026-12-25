@@ -44,6 +44,7 @@ OUTPUT_HEADERS = [
     "ローソク足形状",
     "チャートパターン",
     "パターン信頼度",
+    "出来高急増上昇判定",
 ]
 
 EXCLUDED_FLAGS = {"TRUE", "1", "YES", "Y", "除外"}
@@ -230,7 +231,7 @@ def compute_indicators_and_signals(ticker: str, item: dict, now_str: str) -> lis
         row[16] = "データ不足/未取得"
         row[23], row[24] = 0, 0
         row[25] = now_str
-        row[26], row[27], row[28] = "-", "-", "低"
+        row[26], row[27], row[28], row[29] = "-", "-", "低", "-"
         return row
 
     if isinstance(df.columns, pd.MultiIndex):
@@ -244,4 +245,69 @@ def compute_indicators_and_signals(ticker: str, item: dict, now_str: str) -> lis
     ma25 = closes.rolling(25).mean()
     ma75 = closes.rolling(75).mean()
 
-    bb_
+    bb_mid = closes.rolling(20).mean()
+    bb_sd = closes.rolling(20).std(ddof=0)
+    bb_up2, bb_dn2 = bb_mid + 2 * bb_sd, bb_mid - 2 * bb_sd
+    bb_up3, bb_dn3 = bb_mid + 3 * bb_sd, bb_mid - 3 * bb_sd
+
+    rsi14 = wilder_rsi(closes, 14)
+
+    ema12 = closes.ewm(span=12, adjust=False).mean()
+    ema26 = closes.ewm(span=26, adjust=False).mean()
+    macd = ema12 - ema26
+    signal = macd.ewm(span=9, adjust=False).mean()
+    hist = macd - signal
+
+    vol_avg20 = volumes.rolling(20).mean()
+
+    last_dt = df.index[-1].strftime("%Y-%m-%d")
+    close_last = float(closes.iloc[-1])
+    prev_close = float(closes.iloc[-2]) if len(closes) >= 2 else close_last
+    change_pct = ((close_last - prev_close) / prev_close * 100.0) if prev_close else np.nan
+    vol_ratio = (
+        (float(volumes.iloc[-1]) / float(vol_avg20.iloc[-1]))
+        if pd.notna(vol_avg20.iloc[-1]) and vol_avg20.iloc[-1]
+        else np.nan
+    )
+
+    buy_cnt = 0
+    sell_cnt = 0
+
+    # MAクロス
+    ma_cross = "-"
+    if (
+        len(closes) >= 2
+        and pd.notna(ma5.iloc[-2])
+        and pd.notna(ma25.iloc[-2])
+        and pd.notna(ma5.iloc[-1])
+        and pd.notna(ma25.iloc[-1])
+    ):
+        if ma5.iloc[-2] <= ma25.iloc[-2] and ma5.iloc[-1] > ma25.iloc[-1]:
+            ma_cross = "GC(5/25)"
+            buy_cnt += 1
+        elif ma5.iloc[-2] >= ma25.iloc[-2] and ma5.iloc[-1] < ma25.iloc[-1]:
+            ma_cross = "DC(5/25)"
+            sell_cnt += 1
+
+    # BB状態
+    bb_state = "圏内"
+    if pd.notna(bb_up3.iloc[-1]) and close_last >= bb_up3.iloc[-1]:
+        bb_state = "+3σ到達(SELL警戒)"
+        sell_cnt += 1
+    elif pd.notna(bb_dn3.iloc[-1]) and close_last <= bb_dn3.iloc[-1]:
+        bb_state = "-3σ到達(BUY反発)"
+        buy_cnt += 1
+    elif pd.notna(bb_up2.iloc[-1]) and close_last >= bb_up2.iloc[-1]:
+        bb_state = "+2σ到達"
+        sell_cnt += 1
+    elif pd.notna(bb_dn2.iloc[-1]) and close_last <= bb_dn2.iloc[-1]:
+        bb_state = "-2σ到達"
+        buy_cnt += 1
+
+    # RSI状態
+    rsi_state = "中立"
+    r_last = rsi14.iloc[-1]
+    r_prev = rsi14.iloc[-2] if len(rsi14) >= 2 else np.nan
+    if pd.notna(r_last):
+        if r_last <= 30 and pd.notna(r_prev) and r_last > r_prev:
+            rsi_state = "売られすぎ
