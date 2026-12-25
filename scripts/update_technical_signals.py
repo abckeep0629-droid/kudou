@@ -47,8 +47,8 @@ EXCLUDED_FLAGS = {"TRUE", "1", "YES", "Y", "除外"}
 
 
 def normalize_code(raw: str) -> str:
-    s = re.sub(r"\.T\$", "", str(raw or "").strip(), flags=re.IGNORECASE)
-    return s.upper() if re.match(r"^[0-9A-Z]{4}\$", s, flags=re.IGNORECASE) else ""
+    s = re.sub(r"\.T$", "", str(raw or "").strip(), flags=re.IGNORECASE)
+    return s.upper() if re.match(r"^[0-9A-Z]{4}$", s, flags=re.IGNORECASE) else ""
 
 
 def get_gspread_client() -> gspread.Client:
@@ -62,6 +62,7 @@ def get_gspread_client() -> gspread.Client:
 def load_unique_targets(ws: gspread.Worksheet) -> list[dict]:
     values = ws.get_all_values()
     if len(values) <= 1:
+        print("Master_Tickers has no data rows.")
         return []
 
     headers = [h.strip() for h in values[0]]
@@ -296,6 +297,7 @@ def to_int_safe(val) -> int:
 def main():
     jst = timezone(timedelta(hours=9))
     now_str = datetime.now(jst).strftime("%Y-%m-%d %H:%M")
+    print(f"START update_technical_signals at {now_str}")
 
     gc = get_gspread_client()
     sh = gc.open_by_key(SPREADSHEET_ID)
@@ -304,11 +306,35 @@ def main():
 
     targets = load_unique_targets(src_ws)
     rows = []
+    err_cnt = 0
     for item in targets:
         try:
-            rows.append(compute_indicators_and_signals(item["ticker"], item, now_str))
+            row = compute_indicators_and_signals(item["ticker"], item, now_str)
+            if str(row[16]).startswith("データ不足"):
+                err_cnt += 1
+            rows.append(row)
         except Exception as e:
+            err_cnt += 1
             err_row = [""] * len(OUTPUT_HEADERS)
             err_row[0], err_row[1], err_row[2] = item["code"], item["ticker"], item["name"]
             err_row[16] = f"取得エラー: {str(e)[:80]}"
-            err_row[23], err_row[24] = 0,
+            err_row[23], err_row[24] = 0, 0
+            err_row[-1] = now_str
+            rows.append(err_row)
+        time.sleep(0.25)
+
+    # 複合BUY数（降順）・複合SELL数（降順）でソート
+    rows.sort(key=lambda r: (to_int_safe(r[23]), to_int_safe(r[24])), reverse=True)
+
+    # ヘッダー維持のまま一括置換
+    if out_ws.row_count < len(rows) + 5:
+        out_ws.resize(rows=len(rows) + 20, cols=len(OUTPUT_HEADERS))
+    out_ws.batch_clear([f"A2:Z{max(out_ws.row_count, 2)}"])
+    if rows:
+        out_ws.update("A2", rows, value_input_option="USER_ENTERED")
+
+    print(f"Updated {len(rows)} rows (short/errors: {err_cnt}) into {OUTPUT_SHEET_NAME} at {now_str}")
+
+
+if __name__ == "__main__":
+    main()
