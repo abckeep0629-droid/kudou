@@ -74,11 +74,15 @@ def load_unique_targets(ws: gspread.Worksheet) -> list[dict]:
     seen = set()
     targets = []
     skipped_excluded = 0
+    skipped_dup = 0
 
     for row in values[1:]:
         code_raw = row[idx["コード"]] if 0 <= idx["コード"] < len(row) else ""
         code = normalize_code(code_raw)
-        if not code or code in seen:
+        if not code:
+            continue
+        if code in seen:
+            skipped_dup += 1
             continue
 
         note = str(row[idx["備考・特徴"]]) if 0 <= idx["備考・特徴"] < len(row) else ""
@@ -105,7 +109,10 @@ def load_unique_targets(ws: gspread.Worksheet) -> list[dict]:
         )
         targets.append({"code": code, "ticker": ticker, "name": name})
 
-    print(f"Loaded {len(targets)} unique targets (skipped excluded/note: {skipped_excluded})")
+    print(
+        f"Loaded {len(targets)} unique targets "
+        f"(skipped dup: {skipped_dup}, excluded/note: {skipped_excluded})"
+    )
     return targets
 
 
@@ -179,7 +186,6 @@ def compute_indicators_and_signals(ticker: str, item: dict, now_str: str) -> lis
     buy_cnt = 0
     sell_cnt = 0
 
-    # MAクロス
     ma_cross = "-"
     if (
         len(closes) >= 2
@@ -195,7 +201,6 @@ def compute_indicators_and_signals(ticker: str, item: dict, now_str: str) -> lis
             ma_cross = "DC(5/25)"
             sell_cnt += 1
 
-    # BB状態
     bb_state = "圏内"
     if pd.notna(bb_up3.iloc[-1]) and close_last >= bb_up3.iloc[-1]:
         bb_state = "+3σ到達(SELL警戒)"
@@ -210,7 +215,6 @@ def compute_indicators_and_signals(ticker: str, item: dict, now_str: str) -> lis
         bb_state = "-2σ到達"
         buy_cnt += 1
 
-    # RSI状態
     rsi_state = "中立"
     r_last = rsi14.iloc[-1]
     r_prev = rsi14.iloc[-2] if len(rsi14) >= 2 else np.nan
@@ -226,7 +230,6 @@ def compute_indicators_and_signals(ticker: str, item: dict, now_str: str) -> lis
         elif r_last >= 70:
             rsi_state = "買われすぎ圏"
 
-    # MACD判定
     macd_state = "-"
     if len(macd) >= 2 and all(
         pd.notna(x) for x in [macd.iloc[-2], signal.iloc[-2], macd.iloc[-1], signal.iloc[-1]]
@@ -281,7 +284,7 @@ def get_or_create_output_ws(sh: gspread.Spreadsheet) -> gspread.Worksheet:
 
     current_header = ws.row_values(1)
     if current_header != OUTPUT_HEADERS:
-        ws.update("A1", [OUTPUT_HEADERS])
+        ws.update("A1", [OUTPUT_HEADERS], value_input_option="RAW")
     return ws
 
 
@@ -292,6 +295,19 @@ def to_int_safe(val) -> int:
         return int(float(val))
     except (ValueError, TypeError):
         return 0
+
+
+def deduplicate_rows_by_code(rows: list[list]) -> list[list]:
+    seen_codes = set()
+    unique_rows = []
+    for r in rows:
+        code = normalize_code(r[0] if len(r) > 0 else "")
+        key = code or str(r[1] if len(r) > 1 else "").strip()
+        if not key or key in seen_codes:
+            continue
+        seen_codes.add(key)
+        unique_rows.append(r)
+    return unique_rows
 
 
 def main():
@@ -323,15 +339,26 @@ def main():
             rows.append(err_row)
         time.sleep(0.25)
 
-    # 複合BUY数（降順）・複合SELL数（降順）でソート
+    rows = deduplicate_rows_by_code(rows)
     rows.sort(key=lambda r: (to_int_safe(r[23]), to_int_safe(r[24])), reverse=True)
 
-    # ヘッダー維持のまま一括置換
+    target_rows = max(len(rows) + 20, 200)
     if out_ws.row_count < len(rows) + 5:
-        out_ws.resize(rows=len(rows) + 20, cols=len(OUTPUT_HEADERS))
+        out_ws.resize(rows=target_rows, cols=len(OUTPUT_HEADERS))
     out_ws.batch_clear([f"A2:Z{max(out_ws.row_count, 2)}"])
     if rows:
-        out_ws.update("A2", rows, value_input_option="USER_ENTERED")
+        out_ws.update("A2", rows, value_input_option="RAW")
+        end_row = len(rows) + 1
+        out_ws.format(
+            [
+                f"E2:J{end_row}",
+                f"L2:P{end_row}",
+                f"R2:R{end_row}",
+                f"T2:V{end_row}",
+            ],
+            {"numberFormat": {"type": "NUMBER", "pattern": "0.##"}},
+        )
+        out_ws.format(f"X2:Y{end_row}", {"numberFormat": {"type": "NUMBER", "pattern": "0"}})
 
     print(f"Updated {len(rows)} rows (short/errors: {err_cnt}) into {OUTPUT_SHEET_NAME} at {now_str}")
 
