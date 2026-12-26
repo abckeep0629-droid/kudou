@@ -1,12 +1,32 @@
+import base64
+import json
+import os
 import re
 import time
+import gspread
 import yfinance as yf
+from google.oauth2.service_account import Credentials
 from gspread.utils import rowcol_to_a1
+
+SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive",
+]
 
 ETF_PATTERN = re.compile(
     r"(ETF|ETN|REIT|上場投信|上場インデックス|連動型|投資法人|TOPIX-17|日経平均高配当株)",
     re.IGNORECASE,
 )
+
+
+def get_gspread_client() -> gspread.Client:
+    """GitHub Secrets の GCP_SERVICE_ACCOUNT_JSON（JSON/Base64）から認証する。"""
+    raw = os.environ["GCP_SERVICE_ACCOUNT_JSON"].strip()
+    if not raw.startswith("{"):
+        raw = base64.b64decode(raw).decode("utf-8")
+    info = json.loads(raw)
+    creds = Credentials.from_service_account_info(info, scopes=SCOPES)
+    return gspread.authorize(creds)
 
 
 def is_etf_or_fund(name: str, theme: str = "", note: str = "") -> bool:
@@ -67,3 +87,20 @@ def sync_master_tickers_turnover(ws_master) -> None:
     start_cell = rowcol_to_a1(2, turnover_col)
     end_cell = rowcol_to_a1(1 + len(updates), turnover_col)
     ws_master.update(range_name=f"{start_cell}:{end_cell}", values=updates)
+
+
+def main() -> None:
+    spreadsheet_id = os.environ["CONFIG_SPREADSHEET_ID"].strip()
+    gc = get_gspread_client()
+    sh = gc.open_by_key(spreadsheet_id)
+    ws_master = sh.worksheet("Master_Tickers")
+
+    # 既存のテクニカル指標更新処理がある場合は、その直後に呼び出す
+    try:
+        sync_master_tickers_turnover(ws_master)
+    except Exception as e:
+        print(f"[WARN] Master_Tickers 売買代金同期スキップ: {e}")
+
+
+if __name__ == "__main__":
+    main()
