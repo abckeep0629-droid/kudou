@@ -1,9 +1,8 @@
 name: Update Technical Signals
-
 on:
   schedule:
-    - cron: "15 22 * * 1-5" # JST 07:15（月〜金）：売買代金S列更新＋シグナル同期
-  workflow_dispatch: {}
+    - cron: "45 7 * * 1-5" # UTC 07:45 = JST 16:45（平日）
+  workflow_dispatch:
 
 permissions:
   contents: read
