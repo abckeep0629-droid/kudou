@@ -271,7 +271,7 @@ def sync_all(sh: gspread.Spreadsheet) -> None:
         if not code or not name:
             continue
 
-        sym = ticker or (f"{code}.T" if re.match(r"^\d{3,4}[A-Z]?\$", code) else "")
+        sym = ticker or (f"{code}.T" if re.match(r"^\d{3,4}[A-Z]?$", code) else "")
         df = fetch_history(sym) if (sym and not excluded) else pd.DataFrame()
 
         if not df.empty:
@@ -309,4 +309,27 @@ def sync_all(sh: gspread.Spreadsheet) -> None:
 
     # 1. Technical_Signals を A1 から一括上書き（列ズレ防止）
     ws_tech.clear()
-    ws_tech.update(
+    ws_tech.update(range_name="A1", values=[TECH_HEADERS] + tech_rows)
+
+    # 2. Master_Tickers の売買代金列を更新
+    if turnover_updates:
+        start_cell = rowcol_to_a1(2, turnover_col)
+        end_cell = rowcol_to_a1(1 + len(turnover_updates), turnover_col)
+        ws_master.update(range_name=f"{start_cell}:{end_cell}", values=turnover_updates)
+
+    print(f"[INFO] Technical_Signals 同期完了: {ok_count}/{len(tech_rows)} 銘柄を新規取得")
+
+
+def main() -> None:
+    if should_skip_by_calendar():
+        print("[SKIP] 東証休場日のため更新をスキップしました。")
+        return
+
+    spreadsheet_id = os.environ["CONFIG_SPREADSHEET_ID"].strip()
+    gc = get_gspread_client()
+    sh = gc.open_by_key(spreadsheet_id)
+    sync_all(sh)
+
+
+if __name__ == "__main__":
+    main()
