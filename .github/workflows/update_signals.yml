@@ -17,3 +17,11 @@ jobs:
 
       - name: Install dependencies
         run: pip install -r requirements.txt
+
+      - name: Run script
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_RUN: ${{ inputs.force_run || 'false' }}
+          CONFIG_SPREADSHEET_ID: ${{ secrets.CONFIG_SPREADSHEET_ID }}
+          GCP_SERVICE_ACCOUNT_JSON: ${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}
+        run: python scripts/update_technical_signals.py
