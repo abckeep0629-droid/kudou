@@ -4,7 +4,3 @@ numpy>=1.26.0
 gspread>=6.1.0
 google-auth>=2.29.0
 jpholiday
-try:
-    import jpholiday
-except ImportError:
-    jpholiday = None
