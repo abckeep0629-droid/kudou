@@ -3,6 +3,7 @@ import json
 import os
 import re
 import time
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
 import gspread
@@ -35,15 +36,24 @@ TECH_HEADERS = [
     "MA5", "MA25", "MA75", "MAクロス判定", "BB中線(20)", "BB+2σ", "BB-2σ",
     "BB+3σ", "BB-3σ", "BB状態", "RSI(14)", "RSI状態", "MACD", "Signal(9)",
     "Hist", "MACD判定", "複合BUY数", "複合SELL数", "更新日時",
+    "前処理判定", "除外理由", "買いシグナル有効",
 ]
+TECH_COL_COUNT = len(TECH_HEADERS)
+
+
+@dataclass
+class FilterResult:
+    passed: bool
+    severity: str  # "OK" | "WARN" | "BLOCK"
+    reasons: list[str]
 
 
 def is_tse_trading_day(d: date) -> bool:
-    if d.weekday() >= 5:  # 土・日
+    if d.weekday() >= 5:
         return False
     if d.isoformat() in EXTRA_CLOSED_DATES:
         return False
-    if d.month == 1 and d.day in (2, 3):  # 年始休場
+    if d.month == 1 and d.day in (2, 3):
         return False
     if jpholiday.is_holiday(d):
         return False
@@ -57,7 +67,6 @@ def should_skip_by_calendar() -> bool:
         return False
 
     now_jst = datetime.now(JST)
-    # 朝（16時前）の実行時は「前営業日」、夕方以降は「当日」を対象日として判定
     target_date = now_jst.date() if now_jst.hour >= 16 else (now_jst.date() - timedelta(days=1))
     return not is_tse_trading_day(target_date)
 
@@ -75,17 +84,72 @@ def is_etf_or_fund(name: str, theme: str = "", note: str = "") -> bool:
     return bool(ETF_PATTERN.search(f"{name} {theme} {note}"))
 
 
+def _to_float(val):
+    if val is None or val == "":
+        return None
+    if isinstance(val, (int, float)):
+        return float(val) if np.isfinite(val) else None
+    try:
+        v = float(str(val).replace(",", "").replace("%", "").strip())
+        return v if np.isfinite(v) else None
+    except ValueError:
+        return None
+
+
+def prefilter_buy_candidate(
+    *,
+    excluded: bool,
+    is_etf: bool,
+    price,
+    turnover_oku,
+    vol_ratio,
+    high20d_ratio,
+    ret1m,
+    above_ma75,
+    ma75_slope,
+    min_turnover_oku: float = 10.0,  # 売買代金 10億円以上
+    min_vol_ratio: float = 0.8,
+    min_high20d_ratio: float = -0.15,
+    min_ret1m: float = -0.12,
+) -> FilterResult:
+    reasons: list[str] = []
+
+    if excluded:
+        reasons.append("EXCLUDED_FLAG")
+    if is_etf:
+        reasons.append("ETF_REIT")
+    if price is None or price <= 0:
+        reasons.append("INVALID_PRICE")
+
+    if turnover_oku is not None and turnover_oku < min_turnover_oku:
+        reasons.append("LOW_TURNOVER")
+    if vol_ratio is not None and vol_ratio < min_vol_ratio:
+        reasons.append("LOW_VOLUME_RATIO")
+
+    if high20d_ratio is not None and high20d_ratio < min_high20d_ratio:
+        reasons.append("DEEP_DRAWDOWN_20D")
+    if ret1m is not None and ret1m < min_ret1m:
+        reasons.append("DOWNTREND_1M")
+    if above_ma75 is False and (ma75_slope is None or ma75_slope <= 0):
+        reasons.append("BELOW_FALLING_MA75")
+
+    hard_blocks = {"EXCLUDED_FLAG", "ETF_REIT", "INVALID_PRICE", "LOW_TURNOVER"}
+    if any(r in hard_blocks for r in reasons):
+        return FilterResult(False, "BLOCK", reasons)
+    if reasons:
+        return FilterResult(False, "WARN", reasons)
+    return FilterResult(True, "OK", [])
+
+
 def fetch_history(ticker: str, retries: int = 2) -> pd.DataFrame:
     for attempt in range(retries + 1):
         try:
-            # 1) 通常の Ticker.history
             df = yf.Ticker(ticker).history(period="6mo", interval="1d", auto_adjust=False)
             if df is not None and not df.empty:
                 df = df.dropna(subset=["Close"])
                 if len(df) >= 26:
                     return df
 
-            # 2) フォールバック: yf.download（共有IPでの空DF対策）
             df2 = yf.download(
                 ticker,
                 period="6mo",
@@ -106,7 +170,14 @@ def fetch_history(ticker: str, retries: int = 2) -> pd.DataFrame:
     return pd.DataFrame()
 
 
-def calc_technical_row(code: str, ticker: str, name: str, df: pd.DataFrame, now_str: str) -> list:
+def calc_technical_row(
+    code: str,
+    ticker: str,
+    name: str,
+    df: pd.DataFrame,
+    now_str: str,
+    filter_res: FilterResult,
+) -> list:
     close = df["Close"].astype(float)
     vol = df["Volume"].fillna(0).astype(float)
 
@@ -172,7 +243,7 @@ def calc_technical_row(code: str, ticker: str, name: str, df: pd.DataFrame, now_
     else:
         macd_state = "強気" if hist_val > 0 else "弱気"
 
-    buy_cnt = int(sum([
+    raw_buy_cnt = int(sum([
         ma_cross == "GC(5/25)",
         bb_state == "-2σ割れ",
         rsi <= 30,
@@ -185,6 +256,9 @@ def calc_technical_row(code: str, ticker: str, name: str, df: pd.DataFrame, now_
         macd_state == "MACD DC",
     ]))
 
+    buy_cnt = 0 if filter_res.severity == "BLOCK" else raw_buy_cnt
+    buy_active = bool(filter_res.passed and raw_buy_cnt > 0)
+
     return [
         code, ticker, name, last_date, round(last_close, 2), chg_pct, vol_ratio,
         round(ma5, 2), round(ma25, 2), "" if np.isnan(ma75) else round(ma75, 2), ma_cross,
@@ -192,6 +266,7 @@ def calc_technical_row(code: str, ticker: str, name: str, df: pd.DataFrame, now_
         round(rsi, 2), rsi_state,
         round(macd_val, 3), round(sig_val, 3), round(hist_val, 3), macd_state,
         buy_cnt, sell_cnt, now_str,
+        filter_res.severity, "|".join(filter_res.reasons), buy_active,
     ]
 
 
@@ -216,11 +291,9 @@ def guard_before_write(
     if total_rows == 0:
         return False, "tech_rows が空のため書き込み中止"
 
-    # 1. 取得成功率ガード（50%未満はレート制限・障害とみなして既存シートを保護）
     if ok_count < total_rows * 0.5 and not force_run:
         return False, f"取得成功数不足 ({ok_count}/{total_rows}) のため既存シート保護"
 
-    # 2. 基準日同一ガード（休場日・未確定データでの上書き防止）
     prev_date = get_latest_existing_date(existing_tech)
     new_date = max(fetched_dates) if fetched_dates else ""
     if prev_date and new_date and new_date <= prev_date and not force_run:
@@ -239,10 +312,9 @@ def sync_all(sh: gspread.Spreadsheet) -> None:
         ws_tech = sh.worksheet("Technical_Signals")
         existing_tech = ws_tech.get_all_values()
     except gspread.WorksheetNotFound:
-        ws_tech = sh.add_worksheet(title="Technical_Signals", rows=200, cols=26)
+        ws_tech = sh.add_worksheet(title="Technical_Signals", rows=200, cols=TECH_COL_COUNT)
         existing_tech = []
 
-    # 既存行をティッカー（またはコード）で退避し、取得失敗時の空上書きを防ぐ
     existing_map = {}
     for r in existing_tech[1:]:
         key = (r[1] if len(r) > 1 and r[1] else (r[0] if len(r) > 0 else "")).strip()
@@ -267,51 +339,85 @@ def sync_all(sh: gspread.Spreadsheet) -> None:
         theme = (r[4] if len(r) > 4 else "").strip()
         note = (r[5] if len(r) > 5 else "").strip()
         excluded = str(r[6] if len(r) > 6 else "").strip().upper() == "TRUE"
+        prev_turnover = _to_float(r[turnover_col - 1] if len(r) >= turnover_col else None)
 
         if not code or not name:
             continue
 
         sym = ticker or (f"{code}.T" if re.match(r"^\d{3,4}[A-Z]?$", code) else "")
+        is_etf = is_etf_or_fund(name, theme, note)
         df = fetch_history(sym) if (sym and not excluded) else pd.DataFrame()
 
         if not df.empty:
             ok_count += 1
-            row = calc_technical_row(code, sym, name, df, now_str)
-            tech_rows.append(row)
-            fetched_dates.append(row[3])
+            close = df["Close"].astype(float)
+            vol = df["Volume"].fillna(0).astype(float)
+            last_close = float(close.iloc[-1])
+            last_vol = float(vol.iloc[-1])
 
-            last_row = df.dropna(subset=["Close", "Volume"])
-            last_row = last_row[last_row["Volume"] > 0]
-            if not last_row.empty and not is_etf_or_fund(name, theme, note):
-                turnover_oku = round((float(last_row.iloc[-1]["Close"]) * float(last_row.iloc[-1]["Volume"])) / 1e8, 2)
+            vol_ma20 = vol.rolling(20).mean().iloc[-1]
+            vol_ratio = (last_vol / float(vol_ma20)) if vol_ma20 and vol_ma20 > 0 else None
+
+            high20 = float(close.iloc[-20:].max())
+            high20d_ratio = ((last_close - high20) / high20) if high20 > 0 else None
+
+            base_1m = float(close.iloc[-22]) if len(close) >= 22 else float(close.iloc[0])
+            ret1m = ((last_close - base_1m) / base_1m) if base_1m > 0 else None
+
+            if len(close) >= 75:
+                ma75_s = close.rolling(75).mean()
+                ma75_last = float(ma75_s.iloc[-1])
+                above_ma75 = last_close >= ma75_last
+                ma75_prev = float(ma75_s.iloc[-6]) if len(close) >= 80 else ma75_last
+                ma75_slope = ma75_last - ma75_prev
+            else:
+                above_ma75 = None
+                ma75_slope = None
+
+            if last_vol > 0 and not is_etf:
+                turnover_oku = round((last_close * last_vol) / 1e8, 2)
                 turnover_updates.append([turnover_oku])
             else:
-                turnover_updates.append([""])
+                turnover_oku = prev_turnover
+                turnover_updates.append([prev_turnover if prev_turnover is not None else ""])
+
+            filter_res = prefilter_buy_candidate(
+                excluded=excluded,
+                is_etf=is_etf,
+                price=last_close,
+                turnover_oku=turnover_oku,
+                vol_ratio=vol_ratio,
+                high20d_ratio=high20d_ratio,
+                ret1m=ret1m,
+                above_ma75=above_ma75,
+                ma75_slope=ma75_slope,
+            )
+
+            row = calc_technical_row(code, sym, name, df, now_str, filter_res)
+            tech_rows.append(row)
+            fetched_dates.append(row[3])
         else:
-            # 取得失敗時は既存行を保持（列ズレ防止のため A〜C は Master_Tickers 基準に補正）
             prev = existing_map.get(sym) or existing_map.get(code)
-            if prev and len(prev) >= 26:
-                fixed = list(prev[:26])
+            if prev:
+                fixed = list(prev[:TECH_COL_COUNT])
+                while len(fixed) < TECH_COL_COUNT:
+                    fixed.append("")
                 fixed[0], fixed[1], fixed[2] = code, sym, name
                 tech_rows.append(fixed)
             else:
-                tech_rows.append([code, sym, name] + [""] * 22 + [now_str])
-            prev_turnover = r[turnover_col - 1].strip() if len(r) >= turnover_col else ""
-            turnover_updates.append([prev_turnover if prev_turnover else ""])
+                tech_rows.append([code, sym, name] + [""] * (TECH_COL_COUNT - 4) + [now_str])
+            turnover_updates.append([prev_turnover if prev_turnover is not None else ""])
 
         time.sleep(0.35)
 
-    # 書き込み前ガード
     can_write, reason = guard_before_write(tech_rows, existing_tech, ok_count, fetched_dates)
     if not can_write:
         print(f"[GUARD] {reason}")
         return
 
-    # 1. Technical_Signals を A1 から一括上書き（列ズレ防止）
     ws_tech.clear()
     ws_tech.update(range_name="A1", values=[TECH_HEADERS] + tech_rows)
 
-    # 2. Master_Tickers の売買代金列を更新
     if turnover_updates:
         start_cell = rowcol_to_a1(2, turnover_col)
         end_cell = rowcol_to_a1(1 + len(turnover_updates), turnover_col)
