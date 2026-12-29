@@ -34,4 +34,6 @@ jobs:
           GCP_SERVICE_ACCOUNT_JSON: ${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}
         run: |
           echo "START update_technical_signals.py"
+          git status -s || true
+          tail -n 25 scripts/update_technical_signals.py
           python -u scripts/update_technical_signals.py
