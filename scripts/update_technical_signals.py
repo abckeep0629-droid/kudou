@@ -16,7 +16,7 @@ from google.oauth2.service_account import Credentials
 from gspread.utils import rowcol_to_a1
 
 SCOPES = [
-    "https://www.googleapis.com/auth/adsheets",
+    "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
 ]
 JST = timezone(timedelta(hours=9))
@@ -57,6 +57,14 @@ class FilterResult:
     reasons: list[str]
 
 
+def get_required_env(names: list[str], hint: str) -> str:
+    for name in names:
+        val = os.environ.get(name, "").strip()
+        if val:
+            return val
+    raise RuntimeError(f"Missing required environment variable ({' / '.join(names)}). {hint}")
+
+
 def is_tse_trading_day(d: date) -> bool:
     if d.weekday() >= 5:
         return False
@@ -71,7 +79,7 @@ def is_tse_trading_day(d: date) -> bool:
 
 def should_skip_by_calendar() -> bool:
     force_run = os.environ.get("FORCE_RUN", "false").strip().lower() in ("true", "1", "yes")
-    event_name = os.environ.get("EVENT_NAME") or os.environ.get("GITHUB_EVENT_NAME", "")
+    event_name = (os.environ.get("EVENT_NAME") or os.environ.get("GITHUB_EVENT_NAME") or "").strip()
     if force_run or event_name == "workflow_dispatch":
         return False
 
@@ -81,7 +89,10 @@ def should_skip_by_calendar() -> bool:
 
 
 def get_gspread_client() -> gspread.Client:
-    raw = os.environ["GCP_SERVICE_ACCOUNT_JSON"].strip()
+    raw = get_required_env(
+        ["GCP_SERVICE_ACCOUNT_JSON", "GOOGLE_CREDENTIALS_JSON"],
+        "Set GCP_SERVICE_ACCOUNT_JSON in GitHub Actions env/secrets.",
+    )
     if not raw.startswith("{"):
         raw = base64.b64decode(raw).decode("utf-8")
     info = json.loads(raw)
@@ -93,19 +104,6 @@ def is_etf_or_fund(name: str, theme: str = "", note: str = "") -> bool:
     return bool(ETF_PATTERN.search(f"{name} {theme} {note}"))
 
 
-def _to_float(val: Any) -> float | None:
-    if val is None or val == "":
-        return None
-    if isinstance(val, (int, float, np.floating, np.integer)):
-        v = float(val)
-        return v if np.isfinite(v) else None
-    try:
-        v = float(str(val).replace(",", "").replace("%", "").strip())
-        return v if np.isfinite(v) else None
-    except ValueError:
-        return None
-
-
 def _to_bool(val: Any) -> bool:
     if isinstance(val, bool):
         return val
@@ -115,7 +113,6 @@ def _to_bool(val: Any) -> bool:
 
 
 def _safe_sheet_cell(val: Any) -> Any:
-    """gspread / Sheets API に渡してもエラーにならない値へ正規化する。"""
     if val is None:
         return ""
     if isinstance(val, (bool, str, int)):
@@ -223,7 +220,6 @@ def detect_double_bottom(
     if l2_idx - l1_idx < 2:
         return "", None, None
 
-    # l2_idx を含めた直前山まで対象にしてネックライン抜けこぼれを防ぐ
     neckline = float(np.max(highs[l1_idx + 1 : l2_idx + 1]))
     if neckline <= 0:
         return "", None, None
@@ -281,7 +277,7 @@ def calc_technical_row(
     df: pd.DataFrame,
     now_str: str,
     filter_res: FilterResult,
-) -> tuple[list[Any], dict[str, Any]]:
+) -> tuple[list[Any], list[Any], dict[str, Any]]:
     close = df["Close"].astype(float)
     vol = df["Volume"].fillna(0).astype(float)
 
@@ -361,7 +357,6 @@ def calc_technical_row(
     if pattern_state == "W底抜け" and (ma_cross == "GC(5/25)" or macd_state == "MACD GC"):
         pattern_state = "W底強抜け"
 
-    # 5カテゴリーのBUY/SELL集計
     buy_flags = {
         "ma": ma_cross in ("GC(5/25)", "上向き"),
         "bb": bb_state == "-2σ割れ",
@@ -384,7 +379,6 @@ def calc_technical_row(
     elif filter_res.severity == "OK":
         buy_signal_active = buy_count >= 2
     else:
-        # WARN は減点扱いで、強い複合シグナルのみ有効化
         buy_signal_active = buy_count >= 3
 
     reasons_str = "|".join(filter_res.reasons)
@@ -484,11 +478,10 @@ def write_sheet_values(ws: gspread.Worksheet, headers: list[str], rows: list[lis
     ws.update(range_name="A1", values=payload, value_input_option="USER_ENTERED")
 
 
-def load_master_tickers(sh: gspread.Spreadsheet) -> list[dict[str, str]]:
-    tab_name = os.environ.get("MASTER_TAB", "Master_Tickers")
+def load_master_tickers(sh: gspread.Spreadsheet) -> list[dict[str, Any]]:
+    tab_name = (os.environ.get("MASTER_TAB") or "Master_Tickers").strip()
     ws = sh.worksheet(tab_name)
-    records = ws.get_all_records()
-    return records
+    return ws.get_all_records()
 
 
 def main() -> None:
@@ -496,9 +489,12 @@ def main() -> None:
         print("[INFO] Skipped by TSE trading calendar.")
         return
 
-    sheet_id = os.environ["1CqZdBBMclocj6m1DkuNcNNpokkYq53JX7zCQrn0XbwE"].strip()
-    tech_tab = os.environ.get("TECH_TAB", "Technical_Signals")
-    digest_tab = os.environ.get("DIGEST_TAB", "Signal_Digest")
+    sheet_id = get_required_env(
+        ["SPREADSHEET_ID", "GSHEET_ID", "SHEET_ID"],
+        "Add SPREADSHEET_ID to GitHub Actions Secrets and pass it in step env.",
+    )
+    tech_tab = (os.environ.get("TECH_TAB") or "Technical_Signals").strip()
+    digest_tab = (os.environ.get("DIGEST_TAB") or "Signal_Digest").strip()
 
     gc = get_gspread_client()
     sh = gc.open_by_key(sheet_id)
@@ -526,10 +522,11 @@ def main() -> None:
 
         if df.empty:
             gate = FilterResult(False, "BLOCK", ["NO_HISTORY"])
-            fallback_row = [_safe_sheet_cell(v) for v in (
-                [code, ticker, name, "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", 0, 0, now_str, gate.severity, "|".join(gate.reasons), "FALSE", "", "", ""]
-            )]
-            tech_rows.append(fallback_row)
+            fallback_raw = [
+                code, ticker, name, "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+                0, 0, now_str, gate.severity, "|".join(gate.reasons), "FALSE", "", "", "",
+            ]
+            tech_rows.append([_safe_sheet_cell(v) for v in fallback_raw])
             continue
 
         close = df["Close"].astype(float)
@@ -580,7 +577,10 @@ def main() -> None:
     ws_digest = get_or_create_worksheet(sh, digest_tab, rows=max(len(digest_rows) + 50, 200), cols=len(DIGEST_HEADERS) + 2)
     write_sheet_values(ws_digest, DIGEST_HEADERS, digest_rows)
 
-    print(f"[INFO] Updated {tech_tab} ({len(tech_rows)} rows) and {digest_tab} ({len(digest_rows)} rows), active BUY={active_count}.")
+    print(
+        f"[INFO] Updated {tech_tab} ({len(tech_rows)} rows) and {digest_tab} "
+        f"({len(digest_rows)} rows), active BUY={active_count}."
+    )
 
 
 if __name__ == "__main__":
