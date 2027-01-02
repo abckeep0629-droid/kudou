@@ -12,10 +12,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
           cache: "pip"
@@ -29,8 +29,8 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           FORCE_RUN: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
+          SPREADSHEET_ID: ${{ secrets.CONFIG_SPREADSHEET_ID }}
           CONFIG_SPREADSHEET_ID: ${{ secrets.CONFIG_SPREADSHEET_ID }}
           DIGEST_SPREADSHEET_ID: ${{ secrets.DIGEST_SPREADSHEET_ID }}
           GCP_SERVICE_ACCOUNT_JSON: ${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}
         run: python -u scripts/update_technical_signals.py
-
