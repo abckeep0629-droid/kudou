@@ -16,7 +16,7 @@ from google.oauth2.service_account import Credentials
 from gspread.utils import rowcol_to_a1
 
 SCOPES = [
-    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/adsheets",
     "https://www.googleapis.com/auth/drive",
 ]
 JST = timezone(timedelta(hours=9))
@@ -496,7 +496,7 @@ def main() -> None:
         print("[INFO] Skipped by TSE trading calendar.")
         return
 
-    sheet_id = os.environ["SPREADSHEET_ID"].strip()
+    sheet_id = os.environ["1CqZdBBMclocj6m1DkuNcNNpokkYq53JX7zCQrn0XbwE"].strip()
     tech_tab = os.environ.get("TECH_TAB", "Technical_Signals")
     digest_tab = os.environ.get("DIGEST_TAB", "Signal_Digest")
 
