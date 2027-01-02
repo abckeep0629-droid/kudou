@@ -553,8 +553,14 @@ def sync_all(sh: gspread.Spreadsheet) -> None:
         end_cell = rowcol_to_a1(1 + len(turnover_updates), turnover_col)
         ws_master.update(range_name=f"{start_cell}:{end_cell}", values=turnover_updates)
 
-    write_signals_digest(sh, tech_rows)
-    print(f"[INFO] Technical_Signals & Signals_Digest 同期完了: {ok_count}/{len(tech_rows)} 銘柄を新規取得")
+    digest_sheet_id = os.environ.get("DIGEST_SPREADSHEET_ID", "").strip()
+    if digest_sheet_id:
+        sh_digest = sh.client.open_by_key(digest_sheet_id)
+        write_signals_digest(sh_digest, tech_rows)
+        print(f"[INFO] Technical_Signals & Signals_Digest(別シート) 同期完了: {ok_count}/{len(tech_rows)} 銘柄を新規取得")
+    else:
+        write_signals_digest(sh, tech_rows)
+        print(f"[INFO] Technical_Signals & Signals_Digest 同期完了: {ok_count}/{len(tech_rows)} 銘柄を新規取得")
 
 
 def main() -> None:
