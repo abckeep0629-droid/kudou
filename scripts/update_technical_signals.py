@@ -5,6 +5,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from typing import Any
 
 import gspread
 import jpholiday
@@ -61,7 +62,7 @@ def is_tse_trading_day(d: date) -> bool:
         return False
     if d.isoformat() in EXTRA_CLOSED_DATES:
         return False
-    if d.month == 1 and d.day in (2, 3):
+    if d.month == 1 and d.day in (1, 2, 3):
         return False
     if jpholiday.is_holiday(d):
         return False
@@ -69,9 +70,9 @@ def is_tse_trading_day(d: date) -> bool:
 
 
 def should_skip_by_calendar() -> bool:
-    force_run = os.environ.get("FORCE_RUN", "false").lower() == "true"
-    event_name = os.environ.get("EVENT_NAME", "")
-    if event_name == "workflow_dispatch" and force_run:
+    force_run = os.environ.get("FORCE_RUN", "false").strip().lower() in ("true", "1", "yes")
+    event_name = os.environ.get("EVENT_NAME") or os.environ.get("GITHUB_EVENT_NAME", "")
+    if force_run or event_name == "workflow_dispatch":
         return False
 
     now_jst = datetime.now(JST)
@@ -92,11 +93,12 @@ def is_etf_or_fund(name: str, theme: str = "", note: str = "") -> bool:
     return bool(ETF_PATTERN.search(f"{name} {theme} {note}"))
 
 
-def _to_float(val):
+def _to_float(val: Any) -> float | None:
     if val is None or val == "":
         return None
-    if isinstance(val, (int, float)):
-        return float(val) if np.isfinite(val) else None
+    if isinstance(val, (int, float, np.floating, np.integer)):
+        v = float(val)
+        return v if np.isfinite(v) else None
     try:
         v = float(str(val).replace(",", "").replace("%", "").strip())
         return v if np.isfinite(v) else None
@@ -104,17 +106,47 @@ def _to_float(val):
         return None
 
 
+def _to_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return False
+    return str(val).strip().lower() in ("true", "1", "yes", "y", "exclude", "excluded", "除外")
+
+
+def _safe_sheet_cell(val: Any) -> Any:
+    """gspread / Sheets API に渡してもエラーにならない値へ正規化する。"""
+    if val is None:
+        return ""
+    if isinstance(val, (bool, str, int)):
+        return val
+    if isinstance(val, (float, np.floating)):
+        f = float(val)
+        return "" if not np.isfinite(f) else round(f, 4)
+    if isinstance(val, (np.integer,)):
+        return int(val)
+    return str(val)
+
+
+def _normalize_ticker(code: str, ticker: str) -> str:
+    t = (ticker or "").strip()
+    c = re.sub(r"\D", "", str(code or ""))
+    if t:
+        return t
+    return f"{c}.T" if c else ""
+
+
 def prefilter_buy_candidate(
     *,
     excluded: bool,
     is_etf: bool,
-    price,
-    turnover_oku,
-    vol_ratio,
-    high20d_ratio,
-    ret1m,
-    above_ma75,
-    ma75_slope,
+    price: float | None,
+    turnover_oku: float | None,
+    vol_ratio: float | None,
+    high20d_ratio: float | None,
+    ret1m: float | None,
+    above_ma75: bool | None,
+    ma75_slope: float | None,
     min_turnover_oku: float = 10.0,
     min_vol_ratio: float = 0.8,
     min_high20d_ratio: float = -0.15,
@@ -156,15 +188,10 @@ def detect_double_bottom(
     min_gap: int = 5,
     max_bottom_diff: float = 0.06,
     min_depth: float = 0.05,
-    max_breakout_ext: float = 0.08,
+    max_breakout_ext: float = 0.15,
     min_break_vol_ratio: float = 1.1,
     stop_buffer: float = 0.02,
 ) -> tuple[str, float | None, float | None]:
-    """
-    直近 lookback 営業日からダブルボトム（W底）の形成・ネックライン抜けを検出する。
-    戻り値: (状態文字列, ネックライン価格, 損切り目安価格)
-      状態文字列: "W底抜け" | "W底形成" | ""
-    """
     if len(df) < 25:
         return "", None, None
 
@@ -193,9 +220,11 @@ def detect_double_bottom(
     if abs(l1 - l2) / min(l1, l2) > max_bottom_diff:
         return "", None, None
 
-    if l2_idx - l1_idx < 3:
+    if l2_idx - l1_idx < 2:
         return "", None, None
-    neckline = float(np.max(highs[l1_idx + 1 : l2_idx]))
+
+    # l2_idx を含めた直前山まで対象にしてネックライン抜けこぼれを防ぐ
+    neckline = float(np.max(highs[l1_idx + 1 : l2_idx + 1]))
     if neckline <= 0:
         return "", None, None
 
@@ -205,12 +234,12 @@ def detect_double_bottom(
 
     stop_loss = round(l2 * (1.0 - stop_buffer), 2)
 
-    if last_close >= neckline and last_close <= neckline * (1.0 + max_breakout_ext):
+    if neckline <= last_close <= neckline * (1.0 + max_breakout_ext):
         if vol_ratio is None or vol_ratio >= min_break_vol_ratio:
             return "W底抜け", round(neckline, 2), stop_loss
         return "W底形成", round(neckline, 2), stop_loss
 
-    if last_close >= neckline * 0.97 and last_close < neckline:
+    if neckline * 0.97 <= last_close < neckline:
         return "W底形成", round(neckline, 2), stop_loss
 
     return "", round(neckline, 2), stop_loss
@@ -252,7 +281,7 @@ def calc_technical_row(
     df: pd.DataFrame,
     now_str: str,
     filter_res: FilterResult,
-) -> list:
+) -> tuple[list[Any], dict[str, Any]]:
     close = df["Close"].astype(float)
     vol = df["Volume"].fillna(0).astype(float)
 
@@ -263,14 +292,20 @@ def calc_technical_row(
 
     vol_ma20 = vol.rolling(20).mean().iloc[-1]
     vol_ratio_num = float(vol.iloc[-1] / vol_ma20) if vol_ma20 and vol_ma20 > 0 else None
-    vol_ratio = round(vol_ratio_num, 2) if vol_ratio_num is not None else ""
+    vol_ratio: Any = round(vol_ratio_num, 2) if vol_ratio_num is not None else ""
 
-    ma5 = float(close.rolling(5).mean().iloc[-1])
-    ma25 = float(close.rolling(25).mean().iloc[-1])
-    ma75 = float(close.rolling(75).mean().iloc[-1]) if len(close) >= 75 else np.nan
+    ma5_s = close.rolling(5).mean()
+    ma25_s = close.rolling(25).mean()
+    ma75_s = close.rolling(75).mean()
 
-    ma5_prev = float(close.rolling(5).mean().iloc[-2])
-    ma25_prev = float(close.rolling(25).mean().iloc[-2])
+    ma5 = float(ma5_s.iloc[-1])
+    ma25 = float(ma25_s.iloc[-1])
+    ma75_val = float(ma75_s.iloc[-1]) if len(close) >= 75 and pd.notna(ma75_s.iloc[-1]) else None
+    ma75_prev = float(ma75_s.iloc[-6]) if len(close) >= 80 and pd.notna(ma75_s.iloc[-6]) else None
+    ma75_slope = (ma75_val - ma75_prev) if (ma75_val is not None and ma75_prev is not None) else None
+
+    ma5_prev = float(ma5_s.iloc[-2])
+    ma25_prev = float(ma25_s.iloc[-2])
     if ma5_prev <= ma25_prev and ma5 > ma25:
         ma_cross = "GC(5/25)"
     elif ma5_prev >= ma25_prev and ma5 < ma25:
@@ -297,7 +332,7 @@ def calc_technical_row(
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
     rs = gain / loss.replace(0, np.nan)
     rsi = float((100 - (100 / (1 + rs))).iloc[-1])
-    if np.isnan(rsi):
+    if not np.isfinite(rsi):
         rsi = 50.0
     rsi_state = "買われすぎ" if rsi >= 70 else ("売られすぎ" if rsi <= 30 else "中立")
 
@@ -326,4 +361,227 @@ def calc_technical_row(
     if pattern_state == "W底抜け" and (ma_cross == "GC(5/25)" or macd_state == "MACD GC"):
         pattern_state = "W底強抜け"
 
-    raw_buy
+    # 5カテゴリーのBUY/SELL集計
+    buy_flags = {
+        "ma": ma_cross in ("GC(5/25)", "上向き"),
+        "bb": bb_state == "-2σ割れ",
+        "rsi": rsi_state == "売られすぎ",
+        "macd": macd_state in ("MACD GC", "強気"),
+        "pattern": pattern_state in ("W底抜け", "W底強抜け", "W底形成"),
+    }
+    sell_flags = {
+        "ma": ma_cross == "DC(5/25)",
+        "bb": bb_state == "+2σ超",
+        "rsi": rsi_state == "買われすぎ",
+        "macd": macd_state in ("MACD DC", "弱気"),
+        "pattern": False,
+    }
+    buy_count = int(sum(buy_flags.values()))
+    sell_count = int(sum(sell_flags.values()))
+
+    if filter_res.severity == "BLOCK":
+        buy_signal_active = False
+    elif filter_res.severity == "OK":
+        buy_signal_active = buy_count >= 2
+    else:
+        # WARN は減点扱いで、強い複合シグナルのみ有効化
+        buy_signal_active = buy_count >= 3
+
+    reasons_str = "|".join(filter_res.reasons)
+    buy_active_str = "TRUE" if buy_signal_active else "FALSE"
+
+    row = [
+        code,
+        ticker,
+        name,
+        last_date,
+        round(last_close, 2),
+        chg_pct,
+        vol_ratio,
+        round(ma5, 2),
+        round(ma25, 2),
+        round(ma75_val, 2) if ma75_val is not None else "",
+        ma_cross,
+        round(mid, 2),
+        round(bb_p2, 2),
+        round(bb_m2, 2),
+        round(bb_p3, 2),
+        round(bb_m3, 2),
+        bb_state,
+        round(rsi, 2),
+        rsi_state,
+        round(macd_val, 4),
+        round(sig_val, 4),
+        round(hist_val, 4),
+        macd_state,
+        buy_count,
+        sell_count,
+        now_str,
+        filter_res.severity,
+        reasons_str,
+        buy_active_str,
+        pattern_state,
+        neckline_val if neckline_val is not None else "",
+        stop_loss_val if stop_loss_val is not None else "",
+    ]
+    assert len(row) == TECH_COL_COUNT, f"Column mismatch: {len(row)} != {TECH_COL_COUNT}"
+    safe_row = [_safe_sheet_cell(v) for v in row]
+
+    digest_row = [
+        _safe_sheet_cell(v)
+        for v in [
+            code,
+            name,
+            round(last_close, 2),
+            chg_pct,
+            vol_ratio,
+            ma_cross,
+            bb_state,
+            round(rsi, 2),
+            macd_state,
+            pattern_state,
+            neckline_val if neckline_val is not None else "",
+            stop_loss_val if stop_loss_val is not None else "",
+            buy_count,
+            sell_count,
+            filter_res.severity,
+            buy_active_str,
+        ]
+    ]
+
+    meta = {
+        "buy_count": buy_count,
+        "sell_count": sell_count,
+        "buy_signal_active": buy_signal_active,
+        "last_close": last_close,
+        "ma75": ma75_val,
+        "ma75_slope": ma75_slope,
+        "vol_ratio_num": vol_ratio_num,
+    }
+    return safe_row, digest_row, meta
+
+
+def get_or_create_worksheet(sh: gspread.Spreadsheet, title: str, rows: int = 1000, cols: int = 40) -> gspread.Worksheet:
+    try:
+        return sh.worksheet(title)
+    except gspread.WorksheetNotFound:
+        return sh.add_worksheet(title=title, rows=rows, cols=cols)
+
+
+def write_sheet_values(ws: gspread.Worksheet, headers: list[str], rows: list[list[Any]]) -> None:
+    col_count = len(headers)
+    total_rows = max(len(rows) + 1, 2)
+    if ws.row_count < total_rows:
+        ws.resize(rows=total_rows + 50, cols=max(ws.col_count, col_count))
+
+    end_cell = rowcol_to_a1(total_rows, col_count)
+    ws.batch_clear([f"A1:{end_cell}"])
+
+    payload = [headers] + [
+        (r + [""] * max(0, col_count - len(r)))[:col_count]
+        for r in rows
+    ]
+    ws.update(range_name="A1", values=payload, value_input_option="USER_ENTERED")
+
+
+def load_master_tickers(sh: gspread.Spreadsheet) -> list[dict[str, str]]:
+    tab_name = os.environ.get("MASTER_TAB", "Master_Tickers")
+    ws = sh.worksheet(tab_name)
+    records = ws.get_all_records()
+    return records
+
+
+def main() -> None:
+    if should_skip_by_calendar():
+        print("[INFO] Skipped by TSE trading calendar.")
+        return
+
+    sheet_id = os.environ["SPREADSHEET_ID"].strip()
+    tech_tab = os.environ.get("TECH_TAB", "Technical_Signals")
+    digest_tab = os.environ.get("DIGEST_TAB", "Signal_Digest")
+
+    gc = get_gspread_client()
+    sh = gc.open_by_key(sheet_id)
+    master_rows = load_master_tickers(sh)
+    print(f"[INFO] Loaded {len(master_rows)} rows from Master_Tickers.")
+
+    now_str = datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S")
+    tech_rows: list[list[Any]] = []
+    digest_rows: list[list[Any]] = []
+    active_count = 0
+
+    for rec in master_rows:
+        code = str(rec.get("コード") or rec.get("code") or "").strip()
+        name = str(rec.get("銘柄名") or rec.get("name") or "").strip()
+        ticker = _normalize_ticker(code, str(rec.get("ティッカー") or rec.get("ticker") or ""))
+        theme = str(rec.get("テーマ") or rec.get("subtheme") or "")
+        note = str(rec.get("備考") or rec.get("notes") or "")
+        excluded = _to_bool(rec.get("除外") or rec.get("exclude") or rec.get("excluded"))
+
+        if not ticker:
+            continue
+
+        etf_flag = is_etf_or_fund(name, theme, note)
+        df = fetch_history(ticker)
+
+        if df.empty:
+            gate = FilterResult(False, "BLOCK", ["NO_HISTORY"])
+            fallback_row = [_safe_sheet_cell(v) for v in (
+                [code, ticker, name, "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", 0, 0, now_str, gate.severity, "|".join(gate.reasons), "FALSE", "", "", ""]
+            )]
+            tech_rows.append(fallback_row)
+            continue
+
+        close = df["Close"].astype(float)
+        vol = df["Volume"].fillna(0).astype(float)
+        price = float(close.iloc[-1])
+        turnover_oku = float((close.iloc[-1] * vol.iloc[-1]) / 1e8) if len(vol) else None
+
+        vol_ma20 = vol.rolling(20).mean().iloc[-1]
+        vol_ratio_num = float(vol.iloc[-1] / vol_ma20) if vol_ma20 and vol_ma20 > 0 else None
+
+        high20 = float(close.tail(20).max())
+        high20d_ratio = (price / high20 - 1.0) if high20 > 0 else None
+
+        ret1m = (price / float(close.iloc[-21]) - 1.0) if len(close) >= 21 and float(close.iloc[-21]) > 0 else None
+
+        ma75_s = close.rolling(75).mean()
+        ma75_val = float(ma75_s.iloc[-1]) if len(close) >= 75 and pd.notna(ma75_s.iloc[-1]) else None
+        ma75_prev = float(ma75_s.iloc[-6]) if len(close) >= 80 and pd.notna(ma75_s.iloc[-6]) else None
+        ma75_slope = (ma75_val - ma75_prev) if (ma75_val is not None and ma75_prev is not None) else None
+        above_ma75 = (price >= ma75_val) if ma75_val is not None else None
+
+        gate = prefilter_buy_candidate(
+            excluded=excluded,
+            is_etf=etf_flag,
+            price=price,
+            turnover_oku=turnover_oku,
+            vol_ratio=vol_ratio_num,
+            high20d_ratio=high20d_ratio,
+            ret1m=ret1m,
+            above_ma75=above_ma75,
+            ma75_slope=ma75_slope,
+        )
+
+        tech_row, digest_row, meta = calc_technical_row(code, ticker, name, df, now_str, gate)
+        tech_rows.append(tech_row)
+        if meta["buy_signal_active"] or gate.severity != "BLOCK":
+            digest_rows.append(digest_row)
+        if meta["buy_signal_active"]:
+            active_count += 1
+
+    if not tech_rows:
+        print("[WARN] No rows to write; skipping sheet update.")
+        return
+
+    ws_tech = get_or_create_worksheet(sh, tech_tab, rows=max(len(tech_rows) + 50, 200), cols=TECH_COL_COUNT + 2)
+    write_sheet_values(ws_tech, TECH_HEADERS, tech_rows)
+
+    ws_digest = get_or_create_worksheet(sh, digest_tab, rows=max(len(digest_rows) + 50, 200), cols=len(DIGEST_HEADERS) + 2)
+    write_sheet_values(ws_digest, DIGEST_HEADERS, digest_rows)
+
+    print(f"[INFO] Updated {tech_tab} ({len(tech_rows)} rows) and {digest_tab} ({len(digest_rows)} rows), active BUY={active_count}.")
+
+
+if __name__ == "__main__":
+    main()
