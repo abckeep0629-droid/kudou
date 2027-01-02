@@ -37,8 +37,16 @@ TECH_HEADERS = [
     "BB+3σ", "BB-3σ", "BB状態", "RSI(14)", "RSI状態", "MACD", "Signal(9)",
     "Hist", "MACD判定", "複合BUY数", "複合SELL数", "更新日時",
     "前処理判定", "除外理由", "買いシグナル有効",
+    "チャートパターン", "ネックライン", "損切り目安(L2-2%)",
 ]
 TECH_COL_COUNT = len(TECH_HEADERS)
+
+DIGEST_HEADERS = [
+    "コード", "銘柄名", "終値", "前日比(%)", "出来高倍率(20d)",
+    "MAクロス判定", "BB状態", "RSI(14)", "MACD判定",
+    "チャートパターン", "ネックライン", "損切り目安(L2-2%)",
+    "複合BUY数", "複合SELL数", "前処理判定", "買いシグナル有効",
+]
 
 
 @dataclass
@@ -107,7 +115,7 @@ def prefilter_buy_candidate(
     ret1m,
     above_ma75,
     ma75_slope,
-    min_turnover_oku: float = 10.0,  # 売買代金 10億円以上
+    min_turnover_oku: float = 10.0,
     min_vol_ratio: float = 0.8,
     min_high20d_ratio: float = -0.15,
     min_ret1m: float = -0.12,
@@ -139,6 +147,73 @@ def prefilter_buy_candidate(
     if reasons:
         return FilterResult(False, "WARN", reasons)
     return FilterResult(True, "OK", [])
+
+
+def detect_double_bottom(
+    df: pd.DataFrame,
+    vol_ratio: float | None,
+    lookback: int = 60,
+    min_gap: int = 5,
+    max_bottom_diff: float = 0.06,
+    min_depth: float = 0.05,
+    max_breakout_ext: float = 0.08,
+    min_break_vol_ratio: float = 1.1,
+    stop_buffer: float = 0.02,
+) -> tuple[str, float | None, float | None]:
+    """
+    直近 lookback 営業日からダブルボトム（W底）の形成・ネックライン抜けを検出する。
+    戻り値: (状態文字列, ネックライン価格, 損切り目安価格)
+      状態文字列: "W底抜け" | "W底形成" | ""
+    """
+    if len(df) < 25:
+        return "", None, None
+
+    sub = df.tail(lookback).copy()
+    lows = sub["Low"].astype(float).values
+    highs = sub["High"].astype(float).values
+    closes = sub["Close"].astype(float).values
+    n = len(sub)
+    last_close = float(closes[-1])
+
+    l1_end = max(min_gap + 1, n - 15)
+    l1_idx = int(np.argmin(lows[:l1_end]))
+    l1 = float(lows[l1_idx])
+
+    l2_start = l1_idx + min_gap
+    if l2_start >= n - 1:
+        return "", None, None
+
+    l2_rel = int(np.argmin(lows[l2_start:]))
+    l2_idx = l2_start + l2_rel
+    l2 = float(lows[l2_idx])
+
+    if l1 <= 0 or l2 <= 0:
+        return "", None, None
+
+    if abs(l1 - l2) / min(l1, l2) > max_bottom_diff:
+        return "", None, None
+
+    if l2_idx - l1_idx < 3:
+        return "", None, None
+    neckline = float(np.max(highs[l1_idx + 1 : l2_idx]))
+    if neckline <= 0:
+        return "", None, None
+
+    depth = (neckline - max(l1, l2)) / neckline
+    if depth < min_depth:
+        return "", None, None
+
+    stop_loss = round(l2 * (1.0 - stop_buffer), 2)
+
+    if last_close >= neckline and last_close <= neckline * (1.0 + max_breakout_ext):
+        if vol_ratio is None or vol_ratio >= min_break_vol_ratio:
+            return "W底抜け", round(neckline, 2), stop_loss
+        return "W底形成", round(neckline, 2), stop_loss
+
+    if last_close >= neckline * 0.97 and last_close < neckline:
+        return "W底形成", round(neckline, 2), stop_loss
+
+    return "", round(neckline, 2), stop_loss
 
 
 def fetch_history(ticker: str, retries: int = 2) -> pd.DataFrame:
@@ -187,7 +262,8 @@ def calc_technical_row(
     chg_pct = round((last_close / prev_close - 1.0) * 100.0, 2) if prev_close else 0.0
 
     vol_ma20 = vol.rolling(20).mean().iloc[-1]
-    vol_ratio = round(float(vol.iloc[-1] / vol_ma20), 2) if vol_ma20 and vol_ma20 > 0 else ""
+    vol_ratio_num = float(vol.iloc[-1] / vol_ma20) if vol_ma20 and vol_ma20 > 0 else None
+    vol_ratio = round(vol_ratio_num, 2) if vol_ratio_num is not None else ""
 
     ma5 = float(close.rolling(5).mean().iloc[-1])
     ma25 = float(close.rolling(25).mean().iloc[-1])
@@ -243,11 +319,19 @@ def calc_technical_row(
     else:
         macd_state = "強気" if hist_val > 0 else "弱気"
 
+    pattern_state, neckline_val, stop_loss_val = detect_double_bottom(
+        df,
+        vol_ratio=vol_ratio_num,
+    )
+    if pattern_state == "W底抜け" and (ma_cross == "GC(5/25)" or macd_state == "MACD GC"):
+        pattern_state = "W底強抜け"
+
     raw_buy_cnt = int(sum([
         ma_cross == "GC(5/25)",
         bb_state == "-2σ割れ",
         rsi <= 30,
         macd_state == "MACD GC",
+        pattern_state in ("W底抜け", "W底強抜け"),
     ]))
     sell_cnt = int(sum([
         ma_cross == "DC(5/25)",
@@ -267,6 +351,9 @@ def calc_technical_row(
         round(macd_val, 3), round(sig_val, 3), round(hist_val, 3), macd_state,
         buy_cnt, sell_cnt, now_str,
         filter_res.severity, "|".join(filter_res.reasons), buy_active,
+        pattern_state,
+        "" if neckline_val is None else neckline_val,
+        "" if stop_loss_val is None else stop_loss_val,
     ]
 
 
@@ -302,6 +389,40 @@ def guard_before_write(
     return True, "OK"
 
 
+def write_signals_digest(sh: gspread.Spreadsheet, tech_rows: list[list]) -> None:
+    digest_rows = []
+    for row in tech_rows:
+        buy_cnt = int(row[23]) if str(row[23]).isdigit() else 0
+        sell_cnt = int(row[24]) if str(row[24]).isdigit() else 0
+        buy_active = row[28] is True or str(row[28]).upper() == "TRUE"
+        pattern = str(row[29]) if len(row) > 29 else ""
+        if buy_active or buy_cnt >= 1 or sell_cnt >= 1 or pattern in ("W底抜け", "W底強抜け", "W底形成"):
+            digest_rows.append([
+                row[0], row[2], row[4], row[5], row[6],
+                row[10], row[16], row[17], row[22],
+                pattern,
+                row[30] if len(row) > 30 else "",
+                row[31] if len(row) > 31 else "",
+                row[23], row[24], row[26], row[28],
+            ])
+
+    try:
+        ws_digest = sh.worksheet("Signals_Digest")
+    except gspread.WorksheetNotFound:
+        ws_digest = sh.add_worksheet(
+            title="Signals_Digest",
+            rows=max(200, len(digest_rows) + 50),
+            cols=len(DIGEST_HEADERS),
+        )
+
+    needed_rows = len(digest_rows) + 20
+    if ws_digest.row_count < needed_rows or ws_digest.col_count < len(DIGEST_HEADERS):
+        ws_digest.resize(rows=needed_rows, cols=len(DIGEST_HEADERS))
+
+    ws_digest.clear()
+    ws_digest.update(range_name="A1", values=[DIGEST_HEADERS] + digest_rows)
+
+
 def sync_all(sh: gspread.Spreadsheet) -> None:
     ws_master = sh.worksheet("Master_Tickers")
     master_rows = ws_master.get_all_values()
@@ -325,6 +446,9 @@ def sync_all(sh: gspread.Spreadsheet) -> None:
     turnover_col = next((i for i, h in enumerate(headers, start=1) if "売買代金" in str(h)), 19)
     if turnover_col == 19 and (len(headers) < 19 or "売買代金" not in str(headers[18])):
         ws_master.update_cell(1, turnover_col, "売買代金(億円)")
+
+    min_turnover_oku = _to_float(os.environ.get("MIN_TURNOVER_OKU")) or 10.0
+    min_vol_ratio = _to_float(os.environ.get("MIN_VOL_RATIO")) or 0.8
 
     now_str = datetime.now(JST).strftime("%Y-%m-%d %H:%M")
     tech_rows = []
@@ -391,6 +515,8 @@ def sync_all(sh: gspread.Spreadsheet) -> None:
                 ret1m=ret1m,
                 above_ma75=above_ma75,
                 ma75_slope=ma75_slope,
+                min_turnover_oku=min_turnover_oku,
+                min_vol_ratio=min_vol_ratio,
             )
 
             row = calc_technical_row(code, sym, name, df, now_str, filter_res)
@@ -415,6 +541,10 @@ def sync_all(sh: gspread.Spreadsheet) -> None:
         print(f"[GUARD] {reason}")
         return
 
+    needed_rows = len(tech_rows) + 20
+    if ws_tech.row_count < needed_rows or ws_tech.col_count < TECH_COL_COUNT:
+        ws_tech.resize(rows=needed_rows, cols=TECH_COL_COUNT)
+
     ws_tech.clear()
     ws_tech.update(range_name="A1", values=[TECH_HEADERS] + tech_rows)
 
@@ -423,7 +553,8 @@ def sync_all(sh: gspread.Spreadsheet) -> None:
         end_cell = rowcol_to_a1(1 + len(turnover_updates), turnover_col)
         ws_master.update(range_name=f"{start_cell}:{end_cell}", values=turnover_updates)
 
-    print(f"[INFO] Technical_Signals 同期完了: {ok_count}/{len(tech_rows)} 銘柄を新規取得")
+    write_signals_digest(sh, tech_rows)
+    print(f"[INFO] Technical_Signals & Signals_Digest 同期完了: {ok_count}/{len(tech_rows)} 銘柄を新規取得")
 
 
 def main() -> None:
